@@ -46,13 +46,20 @@ const BAIL_BPS = 1500n;
 
 const BPS = 10_000n;
 
+/** A slice the replay refused is made up for this many bars after the entry's last slice. */
+const CATCH_UP = 30;
+
 interface Leg {
   /** seq at which the entry started, or -1 while flat. */
   since: number;
+  /** What the entry may spend in all, fixed when it starts (quote units). */
+  budget: bigint;
+  /** What its filled buys have spent so far. */
+  spent: bigint;
 }
 
 const first = new Map<string, bigint>();
-const legs = new Map<string, Leg>(RISK.map((s) => [s, { since: -1 }]));
+const legs = new Map<string, Leg>(RISK.map((s) => [s, { since: -1, budget: 0n, spent: 0n }]));
 let fills = 0;
 let peak = 0n;
 let bailed = false;
@@ -88,7 +95,12 @@ function dipPpm(state: BarsState): bigint | null {
 
 function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const orders: OrderInput[] = [];
-  for (const f of batch.fills) if (f.status === 'filled') fills++;
+  for (const f of batch.fills) {
+    if (f.status !== 'filled') continue;
+    fills++;
+    const leg = legs.get(f.symbol);
+    if (leg !== undefined && f.side === 'buy') leg.spent += BigInt(f.notional_quote_units);
+  }
   // A warm-up batch, if the feed ever has any, is history only: its orders would be refused.
   const seq = batch.seq - state.warmupBars;
   if (seq < 0) return orders;
@@ -115,7 +127,11 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   if (deciding && barsLeft > SLICES) {
     const dip = dipPpm(state);
     if (dip !== null && dip >= DIP_MIN_PPM && dip <= DIP_MAX_PPM) {
-      for (const leg of legs.values()) if (leg.since < 0) leg.since = seq;
+      for (const leg of legs.values()) {
+        if (leg.since >= 0) continue;
+        leg.since = seq;
+        leg.budget = (state.equity * WEIGHT_BPS) / BPS;
+      }
     }
   }
 
@@ -131,16 +147,17 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
       continue;
     }
 
-    // The entry: walk the position up to its target in equal slices, one per bar.
-    if (leg.since >= 0 && barsLeft > SLICES) {
+    // The entry: spend the leg's budget in equal slices, one per bar. The budget is fixed when the
+    // entry starts, so a falling price never makes it buy more; a slice the replay refused (no bar
+    // at that open, a gap past the slippage cap) shows as budget unspent and is made up on the bars
+    // after the last slice.
+    if (leg.since >= 0 && barsLeft > SLICES && seq - leg.since < SLICES + CATCH_UP) {
       const step = BigInt(Math.min(SLICES, seq - leg.since + 1));
-      const want = (state.equity * WEIGHT_BPS * step) / (BPS * BigInt(SLICES));
-      const have = state.value(symbol, held);
-      let buy = want - have;
+      let buy = (leg.budget * step) / BigInt(SLICES) - leg.spent;
       const room = state.weightRoom(symbol);
       if (buy > room) buy = room;
       if (buy > cash) buy = cash;
-      if (buy >= FILLER_NOTIONAL && seq - leg.since < SLICES) {
+      if (buy >= FILLER_NOTIONAL) {
         orders.push({ side: 'buy', symbol, notional_quote_units: buy, max_slippage_bps: SLIP_BPS });
         cash -= buy;
       }
